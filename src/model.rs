@@ -207,8 +207,14 @@ impl Engine {
     }
 
     /// A descriptor named the flow (pid, process name, endpoints, TCP state).
+    /// Like `on_counts`, it only applies to a srcref that is still tracked: a
+    /// reply that was in flight when the source closed arrives after
+    /// `SRC_REMOVED`, and creating a flow for it would leave a closed socket on
+    /// screen that nothing ever removes.
     pub fn on_desc(&mut self, srcref: u64, proto: Proto, desc: FlowDesc) {
-        let f = self.flow_mut(srcref, proto);
+        let Some(f) = self.flows.get_mut(&srcref) else {
+            return;
+        };
         f.proto = proto;
         f.pid = desc.pid;
         f.pname = desc.pname;
@@ -234,6 +240,9 @@ impl Engine {
     /// A bundled update (counts + optional descriptor) — defensive path.
     pub fn on_update(&mut self, srcref: u64, proto: Proto, counts: Counts, desc: Option<FlowDesc>) {
         if let Some(desc) = desc {
+            // An update that carries its own descriptor may be the first word
+            // about a source, so it creates the flow.
+            self.flow_mut(srcref, proto);
             self.on_desc(srcref, proto, desc);
         }
         self.on_counts(srcref, counts);
@@ -672,6 +681,20 @@ mod tests {
         e.tick(1.0);
         assert!(e.rows().is_empty());
         assert_eq!(e.flow_count(), 0);
+    }
+
+    #[test]
+    fn late_descriptor_does_not_revive_a_removed_flow() {
+        // A descriptor reply that was already in flight when the source closed
+        // arrives after SRC_REMOVED. It must not bring the flow back.
+        let mut e = Engine::new(8);
+        e.on_added(1, Proto::Tcp);
+        e.on_desc(1, Proto::Tcp, desc(9, "x", 80));
+        e.on_removed(1);
+        e.on_desc(1, Proto::Tcp, desc(9, "x", 80));
+        e.tick(1.0);
+        assert_eq!(e.flow_count(), 0);
+        assert!(e.rows().is_empty());
     }
 
     #[test]
